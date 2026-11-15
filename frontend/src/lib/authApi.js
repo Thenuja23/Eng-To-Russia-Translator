@@ -63,7 +63,9 @@ async function request(path, { method = 'GET', body } = {}) {
       message =
         res.status >= 500
           ? `The server could not handle that request (HTTP ${res.status}). The API may be down — start the backend and make sure the frontend proxy points at it.`
-          : `The server returned an unexpected response (HTTP ${res.status}). Please try again.`
+          : res.status === 404
+            ? 'The account service could not be found (HTTP 404). The API proxy is not deployed on this site or is not pointing at a running backend.'
+            : `The server returned an unexpected response (HTTP ${res.status}). Please try again.`
     }
     throw new AuthError(message, res.status)
   }
