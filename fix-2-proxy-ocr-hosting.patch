@@ -1,0 +1,454 @@
+From f49b4f970fc9ee7245711901b47785f76a90f8da Mon Sep 17 00:00:00 2001
+From: Claude <fix@example.invalid>
+Date: Tue, 17 Nov 2026 09:52:11 +0000
+Subject: [PATCH] fix: make the API proxy reachable, repair the OCR route, add
+ free hosting config
+
+Proxy (Vercel):
+- api/[...path].js is a Next.js-only catch-all. On a Vite project it matches a
+  single path segment, so /api/auth/config returned Vercel NOT_FOUND while
+  /api/health worked. Replace it with a single-segment function
+  (frontend/api/proxy.js) fed by one regex rewrite in frontend/vercel.json.
+  Verified on the real platform for /x, /x/ and /x/sub?query.
+- Vercel keeps the original path in req.url, so it is forwarded as-is.
+- Allowlist of proxied prefixes; direct hits on /api/proxy get a 404.
+- Follow the backend's own 307 trailing-slash redirects (even when they carry
+  http://), but pass Google OAuth redirects through to the browser.
+- Return a JSON detail when a host in front of the API answers with HTML/text.
+- Remove the dead repo-root api/ and vercel.json (Root Directory is frontend).
+
+Backend:
+- ocr.py used @app.post with no app/router defined, so the whole backend
+  crashed at import (main.py includes ocr.router). Rebuild it as a proper
+  APIRouter on top of the OCR.space API the last refactor was moving to:
+  honours the free-tier 1 MB cap, auto-detects language (Engine 2) unless
+  OCR_SPACE_LANGUAGE is set, returns 503 when no key is configured.
+
+Hosting:
+- deploy/huggingface: Dockerfile + Space README for a free Hugging Face Space
+  (CPU torch + a pinned, conflict-free transformers set for Opus-MT).
+---
+ api/[...path].js                        | 64 --------------------
+ backend/app/api/routes/ocr.py           | 79 ++++++++++++++++++++-----
+ deploy/huggingface/Dockerfile           | 57 ++++++++++++++++++
+ deploy/huggingface/README.md            | 18 ++++++
+ frontend/api/{[...path].js => proxy.js} | 57 +++++++++++++-----
+ frontend/vercel.json                    | 12 ++--
+ vercel.json                             | 13 ----
+ 7 files changed, 186 insertions(+), 114 deletions(-)
+ delete mode 100644 api/[...path].js
+ create mode 100644 deploy/huggingface/Dockerfile
+ create mode 100644 deploy/huggingface/README.md
+ rename frontend/api/{[...path].js => proxy.js} (60%)
+ delete mode 100644 vercel.json
+
+diff --git a/api/[...path].js b/api/[...path].js
+deleted file mode 100644
+index 9b5ed89..0000000
+--- a/api/[...path].js
++++ /dev/null
+@@ -1,64 +0,0 @@
+-// Same-origin Vercel -> FastAPI proxy. The backend URL stays server-side, and
+-// cookies are forwarded so the existing HttpOnly account session still works.
+-module.exports = async function proxyApi(req, res) {
+-  const backend = (process.env.BACKEND_URL || '').replace(/\/+$/, '')
+-  if (!backend) {
+-    res.statusCode = 503
+-    res.setHeader('content-type', 'application/json; charset=utf-8')
+-    res.end(JSON.stringify({ detail: 'API backend is not configured on this deployment. Set BACKEND_URL and redeploy.' }))
+-    return
+-  }
+-
+-  let backendUrl
+-  try {
+-    backendUrl = new URL(backend)
+-    if (backendUrl.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(backendUrl.hostname)) {
+-      throw new Error('BACKEND_URL must use HTTPS outside localhost.')
+-    }
+-  } catch (error) {
+-    res.statusCode = 500
+-    res.setHeader('content-type', 'application/json; charset=utf-8')
+-    res.end(JSON.stringify({ detail: error.message || 'BACKEND_URL is invalid.' }))
+-    return
+-  }
+-
+-  const incoming = new URL(req.url, 'https://vercel.invalid')
+-  const backendPath = incoming.pathname.replace(/^\/api(?=\/)/, '')
+-  const target = `${backend}${backendPath}${incoming.search}`
+-  const headers = {}
+-  for (const name of ['accept', 'content-type', 'cookie', 'origin', 'user-agent', 'x-requested-with']) {
+-    if (req.headers[name]) headers[name] = req.headers[name]
+-  }
+-  headers['x-forwarded-host'] = req.headers['x-forwarded-host'] || req.headers.host || ''
+-  headers['x-forwarded-proto'] = 'https'
+-
+-  try {
+-    let body
+-    if (req.body !== undefined && req.body !== null) {
+-      body = Buffer.isBuffer(req.body)
+-        ? req.body
+-        : typeof req.body === 'string'
+-          ? req.body
+-          : JSON.stringify(req.body)
+-    } else {
+-      const chunks = []
+-      for await (const chunk of req) chunks.push(Buffer.from(chunk))
+-      body = chunks.length ? Buffer.concat(chunks) : undefined
+-    }
+-    const upstream = await fetch(target, { method: req.method, headers, body })
+-    const payload = Buffer.from(await upstream.arrayBuffer())
+-    res.statusCode = upstream.status
+-    for (const name of ['content-type', 'cache-control', 'www-authenticate', 'retry-after']) {
+-      const value = upstream.headers.get(name)
+-      if (value) res.setHeader(name, value)
+-    }
+-    const cookies = upstream.headers.getSetCookie?.() || []
+-    if (cookies.length) res.setHeader('set-cookie', cookies)
+-    res.end(payload)
+-  } catch {
+-    // Do not include request headers/body or upstream credentials in errors.
+-    res.statusCode = 502
+-    res.setHeader('content-type', 'application/json; charset=utf-8')
+-    res.end(JSON.stringify({ detail: 'Could not reach the API backend. Check BACKEND_URL and backend availability.' }))
+-  }
+-}
+diff --git a/backend/app/api/routes/ocr.py b/backend/app/api/routes/ocr.py
+index 976a16f..09fa2bd 100644
+--- a/backend/app/api/routes/ocr.py
++++ b/backend/app/api/routes/ocr.py
+@@ -1,31 +1,82 @@
++"""OCR route backed by the OCR.space API.
++
++Why this file exists in this shape: the previous version used ``@app.post`` but
++``app`` is never defined in this module, and ``main.py`` includes ``ocr.router``,
++so the whole backend crashed at import time.
++
++Configuration (all optional except the key):
++  OCR_SPACE_API_KEY   free key from https://ocr.space/ocrapi/freekey
++  OCR_SPACE_LANGUAGE  e.g. "rus" or "eng". Unset = OCR.space auto-detect, which
++                      is the default for Engine 2 and handles Russian + English.
++  OCR_SPACE_URL       override the endpoint (used by tests).
++"""
+ import os
++from typing import Optional
++
+ import httpx
+-from fastapi import UploadFile, File, HTTPException
++from fastapi import APIRouter, File, HTTPException, UploadFile
++from pydantic import BaseModel
++
++from app.core.config import settings
++
++router = APIRouter()
++
++OCR_SPACE_URL = "https://api.ocr.space/parse/image"
++# The OCR.space free tier rejects files over 1 MB.
++OCR_SPACE_MAX_BYTES = 1_000_000
+ 
+-@app.post("/ocr")
++
++class OCRResponse(BaseModel):
++    text: str
++    engine: str = "ocr.space"
++    confidence: Optional[float] = None
++
++
++@router.post("/ocr", response_model=OCRResponse)
+ async def ocr(file: UploadFile = File(...)):
+-    api_key = os.getenv("OCR_SPACE_API_KEY")
++    api_key = (settings.ocr_space_api_key or os.getenv("OCR_SPACE_API_KEY") or "").strip()
+     if not api_key:
+         raise HTTPException(503, "OCR is not configured")
+ 
+-    content = await file.read()
+-    if len(content) > 1_000_000:
++    if not file.content_type or not file.content_type.startswith("image/"):
++        raise HTTPException(400, "file must be an image")
++
++    limit = min(OCR_SPACE_MAX_BYTES, settings.max_ocr_upload_bytes)
++    # Read one byte past the cap so oversized uploads are rejected without
++    # buffering an unbounded request body.
++    content = await file.read(limit + 1)
++    if not content:
++        raise HTTPException(400, "empty image")
++    if len(content) > limit:
+         raise HTTPException(413, "Image must be under 1 MB")
+ 
++    data = {"OCREngine": "2"}
++    language = (os.getenv("OCR_SPACE_LANGUAGE") or "").strip()
++    if language:
++        data["language"] = language
++
+     try:
+         async with httpx.AsyncClient(timeout=30) as client:
+             r = await client.post(
+-                "https://api.ocr.space/parse/image",
+-                data={"apikey": api_key, "language": "eng", "OCREngine": "2"},
+-                files={"file": (file.filename, content, file.content_type)},
++                os.getenv("OCR_SPACE_URL") or OCR_SPACE_URL,
++                headers={"apikey": api_key},
++                data=data,
++                files={"file": (file.filename or "image", content, file.content_type)},
+             )
+         r.raise_for_status()
+-    except httpx.HTTPError as e:
+-        raise HTTPException(502, f"OCR service error: {e}")
++        result = r.json()
++    except (httpx.HTTPError, ValueError) as exc:
++        # Report the failure class only; never echo request details.
++        raise HTTPException(502, f"OCR service error ({type(exc).__name__})")
+ 
+-    result = r.json()
+     if result.get("IsErroredOnProcessing"):
+-        raise HTTPException(502, str(result.get("ErrorMessage")))
++        message = result.get("ErrorMessage")
++        if isinstance(message, list):
++            message = "; ".join(str(m) for m in message)
++        raise HTTPException(502, str(message or "OCR service could not process the image"))
+ 
+-    text = " ".join(p["ParsedText"] for p in result["ParsedResults"]).strip()
+-    return {"text": text}
+\ No newline at end of file
++    parsed = result.get("ParsedResults") or []
++    text = " ".join((p.get("ParsedText") or "").strip() for p in parsed).strip()
++    # A blank page is not a server error: return 200 with empty text so the UI
++    # can ask for a clearer photo.
++    return OCRResponse(text=text)
+diff --git a/deploy/huggingface/Dockerfile b/deploy/huggingface/Dockerfile
+new file mode 100644
+index 0000000..8d47f1b
+--- /dev/null
++++ b/deploy/huggingface/Dockerfile
+@@ -0,0 +1,57 @@
++# Backend for the English <-> Russian translator, packaged for a free
++# Hugging Face Space (Docker SDK, "CPU basic": 2 vCPU / 16 GB RAM, no card).
++#
++# The backend code is cloned from GitHub at build time, so this file is the only
++# thing that lives in the Space. After you push backend changes to GitHub, open
++# the Space -> Settings -> "Factory rebuild" to pick them up.
++FROM python:3.11-slim
++
++ENV PYTHONUNBUFFERED=1 \
++    PIP_NO_CACHE_DIR=1 \
++    PIP_DISABLE_PIP_VERSION_CHECK=1
++
++RUN apt-get update \
++ && apt-get install -y --no-install-recommends git \
++ && rm -rf /var/lib/apt/lists/*
++
++# Hugging Face Spaces run containers as uid 1000.
++RUN useradd -m -u 1000 user
++USER user
++ENV HOME=/home/user \
++    PATH=/home/user/.local/bin:$PATH \
++    HF_HOME=/home/user/.cache/huggingface
++WORKDIR /home/user/app
++
++RUN git clone --depth 1 https://github.com/Thenuja23/Eng-To-Russia-Translator.git /home/user/src \
++ && cp -r /home/user/src/backend/app ./app \
++ && cp /home/user/src/backend/requirements.txt ./requirements.txt \
++ && rm -rf /home/user/src
++
++# CPU-only torch first (the default PyPI wheel drags in ~2 GB of CUDA libraries),
++# then the repo's pinned requirements together with a matching ML set. Installing
++# transformers on top of the pins afterwards would silently upgrade pydantic and
++# anyio and break FastAPI 0.104, which is why everything is resolved in one pass.
++RUN pip install --user torch==2.4.1 --index-url https://download.pytorch.org/whl/cpu \
++ && pip install --user -r requirements.txt \
++      transformers==4.44.2 numpy==1.26.4 sentencepiece==0.2.0 sacremoses==0.1.1 \
++ && (pip check || true)
++
++# Fail the build loudly, with a hint, if the backend cannot even be imported.
++RUN python -c "import torch, transformers; print('torch', torch.__version__)" \
++ && python -c "import app.main; print('backend imports OK')" \
++ || (echo "BUILD CHECK FAILED: the backend could not be imported. If the error mentions ocr.py, push the ocr.py fix to GitHub, then Factory rebuild." && exit 1)
++
++# Cache both Opus-MT models in the image so the first translation is not slow.
++# Best effort: if this step is skipped they download on first use instead.
++RUN python -c "from transformers import pipeline; pipeline('translation', model='Helsinki-NLP/opus-mt-en-ru'); pipeline('translation', model='Helsinki-NLP/opus-mt-ru-en'); print('models cached')" \
++ || echo "Model preload skipped; models will download on the first request."
++
++# Accounts live in SQLite. Free Spaces have no persistent disk, so accounts reset
++# whenever the Space restarts or is rebuilt (see README).
++RUN mkdir -p /home/user/data
++ENV AUTH_DB_PATH=/home/user/data/auth.db \
++    AUTH_COOKIE_SECURE=true \
++    AUTH_PROTECT_FEATURES=true
++
++EXPOSE 7860
++CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "7860"]
+diff --git a/deploy/huggingface/README.md b/deploy/huggingface/README.md
+new file mode 100644
+index 0000000..c2c737e
+--- /dev/null
++++ b/deploy/huggingface/README.md
+@@ -0,0 +1,18 @@
++---
++title: English to Russian Translator API
++emoji: 🔤
++colorFrom: blue
++colorTo: indigo
++sdk: docker
++app_port: 7860
++pinned: false
++---
++
++Backend API for https://eng-to-russia-translator.vercel.app (FastAPI + Opus-MT).
++
++Settings > Variables and secrets:
++
++- `OCR_SPACE_API_KEY` (secret, optional): free key from https://ocr.space/ocrapi/freekey. Without it the photo-to-text feature returns "OCR is not configured".
++- `OCR_SPACE_LANGUAGE` (variable, optional): e.g. `rus` or `eng`. Leave unset for auto-detect.
++
++Notes: free Spaces sleep after about 48 hours without traffic (the first request after that takes a minute or two), and accounts are stored in a SQLite file that is reset whenever the Space restarts or is rebuilt.
+diff --git a/frontend/api/[...path].js b/frontend/api/proxy.js
+similarity index 60%
+rename from frontend/api/[...path].js
+rename to frontend/api/proxy.js
+index b3a1dfd..7c54153 100644
+--- a/frontend/api/[...path].js
++++ b/frontend/api/proxy.js
+@@ -1,17 +1,23 @@
+ // Same-origin Vercel -> FastAPI proxy.
+ //
+-// Lives in frontend/api because the Vercel project's Root Directory is
+-// `frontend`: anything outside that folder (including a repo-root api/ or
+-// vercel.json) is never deployed. This package is "type": "module", so the
+-// handler must be an ES module.
++// How requests get here: frontend/vercel.json rewrites the API prefixes
++// (/auth, /translation, ...) to this single function. The function is
++// deliberately NOT a catch-all file such as api/[...path].js: catch-all file
++// names are a Next.js feature and match only ONE path segment on a Vite
++// project, so /api/auth/config would return Vercel's NOT_FOUND.
+ //
+-// The backend URL stays server-side and cookies are forwarded so the HttpOnly
+-// account session keeps working on the same origin.
++// Vercel keeps the ORIGINAL path in req.url (e.g. /auth/config?x=1), which is
++// what gets forwarded. The backend URL stays server-side, and cookies are
++// forwarded so the HttpOnly session keeps working on the same origin.
++//
++// This package is "type": "module", so the handler must be an ES module.
+ 
++const ALLOWED_PATH = /^\/(?:(?:translation|text|feedback|ocr|ai|vocab|auth)(?:\/|$)|health$)/
+ const REQUEST_HEADERS = ['accept', 'content-type', 'cookie', 'origin', 'user-agent', 'x-requested-with']
+ // `location` matters: /auth/google/start and the OAuth callback answer with
+ // redirects that the browser itself must follow.
+ const RESPONSE_HEADERS = ['content-type', 'cache-control', 'www-authenticate', 'retry-after', 'location']
++const MAX_BACKEND_REDIRECTS = 3
+ 
+ function sendJson(res, status, body) {
+   res.statusCode = status
+@@ -33,6 +39,27 @@ async function readBody(req) {
+   return JSON.stringify(parsed)
+ }
+ 
++// Do not follow redirects blindly: Google OAuth redirects must reach the
++// browser. But FastAPI redirects /translation -> /translation/ with a 307, and
++// behind a TLS-terminating host that Location can carry http:// instead of
++// https://. Follow only method-preserving redirects that stay on the backend
++// host, and always re-issue them to the configured backend origin.
++async function forward(backendUrl, firstTarget, init) {
++  let target = firstTarget
++  for (let hop = 0; ; hop += 1) {
++    const upstream = await fetch(target, { ...init, redirect: 'manual' })
++    const location = upstream.headers.get('location')
++    if (hop < MAX_BACKEND_REDIRECTS && (upstream.status === 307 || upstream.status === 308) && location) {
++      const next = new URL(location, target)
++      if (next.host === backendUrl.host) {
++        target = `${backendUrl.origin}${next.pathname}${next.search}`
++        continue
++      }
++    }
++    return upstream
++  }
++}
++
+ export default async function proxyApi(req, res) {
+   const backend = (process.env.BACKEND_URL || '').trim().replace(/\/+$/, '')
+   if (!backend) {
+@@ -51,11 +78,13 @@ export default async function proxyApi(req, res) {
+     return sendJson(res, 500, { detail: error.message || 'BACKEND_URL is invalid.' })
+   }
+ 
+-  // Depending on how the rewrite is applied, req.url is either the original
+-  // path (/auth/me) or the rewritten one (/api/auth/me). Normalise both.
+   const incoming = new URL(req.url, 'https://vercel.invalid')
+-  const backendPath = incoming.pathname.replace(/^\/api(?=\/)/, '')
+-  const target = `${backendUrl.origin}${backendUrl.pathname.replace(/\/+$/, '')}${backendPath}${incoming.search}`
++  // Only the API routes the frontend uses may be proxied. This also rejects a
++  // direct hit on /api/proxy and keeps backend docs/internals unreachable.
++  if (!ALLOWED_PATH.test(incoming.pathname)) {
++    return sendJson(res, 404, { detail: 'Not found' })
++  }
++  const target = `${backendUrl.origin}${backendUrl.pathname.replace(/\/+$/, '')}${incoming.pathname}${incoming.search}`
+ 
+   const headers = {}
+   for (const name of REQUEST_HEADERS) {
+@@ -69,20 +98,18 @@ export default async function proxyApi(req, res) {
+ 
+   try {
+     const body = await readBody(req)
+-    // redirect: 'manual' so Google OAuth redirects reach the browser instead of
+-    // being followed server-side.
+-    const upstream = await fetch(target, { method: req.method, headers, body, redirect: 'manual' })
++    const upstream = await forward(backendUrl, target, { method: req.method, headers, body })
+     const payload = Buffer.from(await upstream.arrayBuffer())
+ 
+     const contentType = upstream.headers.get('content-type') || ''
+     if (upstream.status >= 400 && !/json/i.test(contentType)) {
+-      // A host in front of the API (dead tunnel, sleeping service, wrong
++      // A host in front of the API (sleeping Space, dead tunnel, wrong
+       // BACKEND_URL) answered with plain text/HTML. Turn it into the JSON shape
+       // the UI already understands instead of an opaque error.
+       return sendJson(res, upstream.status >= 500 ? 502 : upstream.status, {
+         detail:
+           `The API backend answered HTTP ${upstream.status} without a JSON body. ` +
+-          'Check that BACKEND_URL points at the running FastAPI service.',
++          'It may be waking up or BACKEND_URL may be wrong. Try again in a minute.',
+       })
+     }
+ 
+diff --git a/frontend/vercel.json b/frontend/vercel.json
+index a76c116..9ebbac8 100644
+--- a/frontend/vercel.json
++++ b/frontend/vercel.json
+@@ -1,13 +1,9 @@
+ {
+   "$schema": "https://openapi.vercel.sh/vercel.json",
+   "rewrites": [
+-    { "source": "/translation/:path*", "destination": "/api/translation/:path*" },
+-    { "source": "/text/:path*", "destination": "/api/text/:path*" },
+-    { "source": "/feedback/:path*", "destination": "/api/feedback/:path*" },
+-    { "source": "/ocr/:path*", "destination": "/api/ocr/:path*" },
+-    { "source": "/ai/:path*", "destination": "/api/ai/:path*" },
+-    { "source": "/vocab/:path*", "destination": "/api/vocab/:path*" },
+-    { "source": "/health", "destination": "/api/health" },
+-    { "source": "/auth/:path*", "destination": "/api/auth/:path*" }
++    {
++      "source": "/(translation|text|feedback|ocr|ai|vocab|auth|health)(/.*)?",
++      "destination": "/api/proxy"
++    }
+   ]
+ }
+diff --git a/vercel.json b/vercel.json
+deleted file mode 100644
+index a76c116..0000000
+--- a/vercel.json
++++ /dev/null
+@@ -1,13 +0,0 @@
+-{
+-  "$schema": "https://openapi.vercel.sh/vercel.json",
+-  "rewrites": [
+-    { "source": "/translation/:path*", "destination": "/api/translation/:path*" },
+-    { "source": "/text/:path*", "destination": "/api/text/:path*" },
+-    { "source": "/feedback/:path*", "destination": "/api/feedback/:path*" },
+-    { "source": "/ocr/:path*", "destination": "/api/ocr/:path*" },
+-    { "source": "/ai/:path*", "destination": "/api/ai/:path*" },
+-    { "source": "/vocab/:path*", "destination": "/api/vocab/:path*" },
+-    { "source": "/health", "destination": "/api/health" },
+-    { "source": "/auth/:path*", "destination": "/api/auth/:path*" }
+-  ]
+-}
+-- 
+2.43.0
+
