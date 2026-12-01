@@ -200,27 +200,15 @@ Relevant settings (see `backend/.env.example`): `AI_ENABLED`,
 
 ### Vercel frontend and API backend
 
-The Vercel deployment proxies `/ai`, `/auth`, `/translation`, and the other
-API paths to FastAPI through a same-origin function. Set the Vercel project
-environment variable `BACKEND_URL` to the HTTPS origin of the deployed FastAPI
-service (for example, `https://your-api.example.com`, with no route suffix),
-then redeploy. The proxy preserves the user's session cookie and forwards API
-keys only in the request body to FastAPI; it does not log request data. The
-development Vite proxy continues to use `VITE_BACKEND_URL` or
-`http://127.0.0.1:8000`.
+The Vercel deployment serves the Vite frontend and runs the FastAPI backend
+directly via `frontend/api/index.py` (using MyMemory free online translation
+when local Opus-MT weights are not present, plus built-in Russian vocabulary
+analysis, auth, AI ensemble, and optional OCR.space support).
 
-If connecting a provider returns HTTP 404, check that the deployed backend
-includes `PUT /ai/credentials/{provider}` and restart/redeploy it. Provider
-validation failures are returned separately as useful 422/502 errors.
-
-### Vercel frontend and API backend
-
-The Vercel deployment proxies `/ai`, `/auth`, `/translation`, and the other
-API paths to FastAPI through a same-origin function. Set the Vercel project
-environment variable `BACKEND_URL` to the HTTPS origin of the deployed FastAPI
-service (for example, `https://your-api.example.com`, with no route suffix),
-then redeploy. The proxy preserves the user's session cookie and forwards API
-keys only in the request body to FastAPI; it does not log request data. The
+To route API calls to an external backend instead (such as a Hugging Face Space
+with local Opus-MT models), set the Vercel project environment variable
+`BACKEND_URL` to the HTTPS origin of that FastAPI service (for example,
+`https://your-api.example.com`, with no route suffix) and redeploy. The
 development Vite proxy continues to use `VITE_BACKEND_URL` or
 `http://127.0.0.1:8000`.
 
