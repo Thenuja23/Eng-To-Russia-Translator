@@ -260,18 +260,24 @@ class VercelRoutingAndProxyMiddleware:
         await self.asgi_app(forwarded_scope, receive, send)
 
 
-try:
-    from app.main import app as _fastapi_app
+def _build_app() -> FastAPI:
+    try:
+        from app.main import app as _fastapi_app
 
-    _fastapi_app.add_middleware(VercelRoutingAndProxyMiddleware)
-    app = _fastapi_app
-except Exception as _startup_exc:  # pragma: no cover - diagnostic fallback on serverless
-    traceback.print_exc()
-    _err_detail = f"Backend startup failed ({type(_startup_exc).__name__}): {_startup_exc}"
-    app = FastAPI()
+        _fastapi_app.add_middleware(VercelRoutingAndProxyMiddleware)
+        return _fastapi_app
+    except Exception as _startup_exc:  # pragma: no cover - diagnostic fallback on serverless
+        traceback.print_exc()
+        _err_detail = f"Backend startup failed ({type(_startup_exc).__name__}): {_startup_exc}"
+        fallback = FastAPI()
 
-    @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
-    async def _startup_error(full_path: str = ""):
-        from fastapi.responses import JSONResponse
+        @fallback.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+        async def _startup_error(full_path: str = ""):
+            from fastapi.responses import JSONResponse
 
-        return JSONResponse({"detail": _err_detail}, status_code=500)
+            return JSONResponse({"detail": _err_detail}, status_code=500)
+
+        return fallback
+
+
+app = _build_app()
