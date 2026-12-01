@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Mirror lightweight FastAPI backend modules into frontend/api/_backend/app.
+"""Mirror lightweight FastAPI backend modules into frontend/backend_app/app.
 
 Because the Vercel project's Root Directory is ``frontend``, anything outside
-``frontend/`` is outside Vercel's build sandbox. Running this script keeps
-``frontend/api/_backend/app`` in sync with ``backend/app`` while omitting
-tests, caches, and unused heavy CV/OCR modules.
+``frontend/`` is outside Vercel's build sandbox. Storing the synced backend
+outside ``api/_*`` (in ``frontend/backend_app/app``) and declaring it in
+``frontend/vercel.json`` ``functions.includeFiles`` guarantees Vercel bundles it
+alongside ``frontend/api/index.py``.
 """
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "backend" / "app"
-DEST = ROOT / "frontend" / "api" / "_backend" / "app"
+DEST = ROOT / "frontend" / "backend_app" / "app"
 
 EXCLUDED_REL_PATHS = {
     "tests",

@@ -16,21 +16,23 @@ import json
 import os
 import re
 import sys
+import traceback
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Tuple
+from typing import Any, Callable, Dict, List, Tuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 
 import httpx
+from fastapi import FastAPI
 
 _API_DIR = Path(__file__).resolve().parent
-_SYNCED_BACKEND = _API_DIR / "_backend"
-_REPO_BACKEND = _API_DIR.parent.parent / "backend"
+_FRONTEND_DIR = _API_DIR.parent
+_SYNCED_BACKEND = _FRONTEND_DIR / "backend_app"
+_LEGACY_SYNCED = _API_DIR / "_backend"
+_REPO_BACKEND = _FRONTEND_DIR.parent / "backend"
 
-for _candidate in (_SYNCED_BACKEND, _REPO_BACKEND):
+for _candidate in (_SYNCED_BACKEND, _LEGACY_SYNCED, _REPO_BACKEND):
     if (_candidate / "app" / "main.py").exists() and str(_candidate) not in sys.path:
         sys.path.insert(0, str(_candidate))
-
-from app.main import app as fastapi_app  # noqa: E402
 
 ALLOWED_PATH = re.compile(
     r"^/(?:(?:translation|text|feedback|ocr|ai|vocab|auth)(?:/|$)|health$)"
@@ -230,23 +232,46 @@ async def _proxy_request(
     )
 
 
-async def app(scope: Dict[str, Any], receive: Callable, send: Callable) -> None:
-    if scope.get("type") != "http":
-        await fastapi_app(scope, receive, send)
-        return
+class VercelRoutingAndProxyMiddleware:
+    """ASGI middleware restoring the rewritten API path and optional proxy."""
 
-    effective_path, cleaned_query, allowed = _extract_route(scope)
-    if not allowed:
-        await _send_json(send, 404, {"detail": "Not found"})
-        return
+    def __init__(self, asgi_app: Callable) -> None:
+        self.asgi_app = asgi_app
 
-    backend = (os.environ.get("BACKEND_URL") or "").strip().rstrip("/")
-    if backend:
-        await _proxy_request(backend, effective_path, cleaned_query, scope, receive, send)
-        return
+    async def __call__(self, scope: Dict[str, Any], receive: Callable, send: Callable) -> None:
+        if scope.get("type") != "http":
+            await self.asgi_app(scope, receive, send)
+            return
 
-    forwarded_scope = dict(scope)
-    forwarded_scope["path"] = effective_path
-    forwarded_scope["raw_path"] = effective_path.encode("utf-8")
-    forwarded_scope["query_string"] = cleaned_query
-    await fastapi_app(forwarded_scope, receive, send)
+        effective_path, cleaned_query, allowed = _extract_route(scope)
+        if not allowed:
+            await _send_json(send, 404, {"detail": "Not found"})
+            return
+
+        backend = (os.environ.get("BACKEND_URL") or "").strip().rstrip("/")
+        if backend:
+            await _proxy_request(backend, effective_path, cleaned_query, scope, receive, send)
+            return
+
+        forwarded_scope = dict(scope)
+        forwarded_scope["path"] = effective_path
+        forwarded_scope["raw_path"] = effective_path.encode("utf-8")
+        forwarded_scope["query_string"] = cleaned_query
+        await self.asgi_app(forwarded_scope, receive, send)
+
+
+try:
+    from app.main import app as _fastapi_app
+
+    _fastapi_app.add_middleware(VercelRoutingAndProxyMiddleware)
+    app = _fastapi_app
+except Exception as _startup_exc:  # pragma: no cover - diagnostic fallback on serverless
+    traceback.print_exc()
+    _err_detail = f"Backend startup failed ({type(_startup_exc).__name__}): {_startup_exc}"
+    app = FastAPI()
+
+    @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+    async def _startup_error(full_path: str = ""):
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse({"detail": _err_detail}, status_code=500)
