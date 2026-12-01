@@ -541,7 +541,7 @@ class TranslationService:
         if unsupported is not None:
             return unsupported
 
-        requested = (engine or self.default or "").strip().lower()
+        requested = (engine or "").strip().lower()
         cache_key = TranslationCache.make_key(
             requested, src, tgt, text or "", self._cache_options(kwargs)
         )
