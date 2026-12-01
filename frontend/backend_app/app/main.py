@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 import logging
+import os
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,7 +16,15 @@ logger = logging.getLogger("app.startup")
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    settings.validate_auth_configuration()
+    try:
+        settings.validate_auth_configuration()
+    except ValueError as exc:
+        if os.environ.get("VERCEL"):
+            logger.warning("Disabling invalid Google OAuth config on Vercel: %s", exc)
+            settings.auth_google_client_id = None
+            settings.auth_google_client_secret = None
+        else:
+            raise
     if not settings.google_oauth_configured:
         logger.warning(
             "Google OAuth is disabled: set AUTH_GOOGLE_CLIENT_ID and "

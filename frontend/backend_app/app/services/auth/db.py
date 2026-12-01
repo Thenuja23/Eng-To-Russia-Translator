@@ -7,6 +7,7 @@ Switching to Postgres later only requires replacing this module.
 """
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 import uuid
@@ -120,7 +121,16 @@ def _resolve_db_path() -> Path:
     if not path.is_absolute():
         # Resolve relative paths against the backend directory, not the CWD.
         path = Path(__file__).resolve().parents[3] / path
-    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if os.environ.get("VERCEL") and not os.access(path.parent, os.W_OK):
+            raise PermissionError(f"{path.parent} is read-only")
+    except OSError:
+        if os.environ.get("VERCEL"):
+            path = Path("/tmp/etr_auth.db")
+            path.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            raise
     return path
 
 

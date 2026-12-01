@@ -193,8 +193,8 @@ class Settings(BaseSettings):
 
     def model_post_init(self, __context: Any) -> None:
         # On Vercel serverless functions, the deployment bundle (/var/task) is
-        # read-only, so default SQLite storage to /tmp unless overridden.
-        if os.environ.get("VERCEL") and not os.environ.get("AUTH_DB_PATH") and self.auth_db_path == _DEFAULT_AUTH_DB:
+        # read-only, so force SQLite storage into /tmp unless already under /tmp.
+        if os.environ.get("VERCEL") and not str(self.auth_db_path).startswith("/tmp/"):
             self.auth_db_path = "/tmp/etr_auth.db"
 
     @field_validator(
@@ -249,7 +249,7 @@ class Settings(BaseSettings):
                 return re.split(r"[\s(#;]+", stripped, maxsplit=1)[0]
         return value
 
-    @field_validator("auth_app_base_url", "auth_google_redirect_uri", mode="before")
+    @field_validator("auth_app_base_url", "auth_google_redirect_uri", "auth_db_path", mode="before")
     @classmethod
     def _coerce_url_env(cls, value: Any) -> Any:
         if isinstance(value, str):

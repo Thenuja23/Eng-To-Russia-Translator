@@ -257,7 +257,25 @@ class VercelRoutingAndProxyMiddleware:
         forwarded_scope["path"] = effective_path
         forwarded_scope["raw_path"] = effective_path.encode("utf-8")
         forwarded_scope["query_string"] = cleaned_query
-        await self.asgi_app(forwarded_scope, receive, send)
+
+        started = False
+
+        async def _guarded_send(message: Dict[str, Any]) -> None:
+            nonlocal started
+            if message.get("type") == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.asgi_app(forwarded_scope, receive, _guarded_send)
+        except Exception as exc:  # pragma: no cover - surface runtime failures cleanly
+            traceback.print_exc()
+            if not started:
+                await _send_json(
+                    send,
+                    500,
+                    {"detail": f"Request error ({type(exc).__name__}): {exc}"},
+                )
 
 
 def _build_app() -> FastAPI:
