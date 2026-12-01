@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+import time
 import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Tuple
@@ -53,6 +54,36 @@ RESPONSE_HEADERS = (
     "location",
 )
 MAX_BACKEND_REDIRECTS = 3
+_BACKEND_HEALTH_CACHE: Dict[str, Tuple[float, bool]] = {}
+_BACKEND_HEALTH_TTL_SECONDS = 120.0
+
+
+async def _external_backend_healthy(backend: str) -> bool:
+    """Probe ``BACKEND_URL/health`` briefly; fall back in-process if dead/503."""
+    parsed = urlparse(backend)
+    if not parsed.scheme or not parsed.netloc:
+        return False
+    if parsed.scheme != "https" and parsed.hostname not in ("localhost", "127.0.0.1"):
+        return False
+
+    now = time.monotonic()
+    cached = _BACKEND_HEALTH_CACHE.get(backend)
+    if cached is not None and cached[0] > now:
+        return cached[1]
+
+    health_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}/health"
+    healthy = False
+    try:
+        async with httpx.AsyncClient(timeout=2.5, follow_redirects=False) as client:
+            resp = await client.get(health_url)
+        ctype = resp.headers.get("content-type", "").lower()
+        if resp.status_code == 200 and "json" in ctype:
+            healthy = resp.json().get("status") == "ok"
+    except Exception:
+        healthy = False
+
+    _BACKEND_HEALTH_CACHE[backend] = (now + _BACKEND_HEALTH_TTL_SECONDS, healthy)
+    return healthy
 
 
 async def _send_json(send: Callable, status: int, body: dict) -> None:
@@ -248,8 +279,15 @@ class VercelRoutingAndProxyMiddleware:
             await _send_json(send, 404, {"detail": "Not found"})
             return
 
-        backend = (os.environ.get("BACKEND_URL") or "").strip().rstrip("/")
-        if backend:
+        backend = re.split(
+            r"[\s(#;]+", (os.environ.get("BACKEND_URL") or "").strip(), maxsplit=1
+        )[0].rstrip("/")
+        strict = (os.environ.get("PROXY_STRICT") or "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if backend and (strict or await _external_backend_healthy(backend)):
             await _proxy_request(backend, effective_path, cleaned_query, scope, receive, send)
             return
 
