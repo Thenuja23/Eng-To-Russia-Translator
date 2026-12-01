@@ -266,6 +266,8 @@ class VercelRoutingAndProxyMiddleware:
                 started = True
             await send(message)
 
+        # Guard ASGI dispatch so unhandled exceptions before headers are sent
+        # return structured JSON instead of an opaque FUNCTION_INVOCATION_FAILED.
         try:
             await self.asgi_app(forwarded_scope, receive, _guarded_send)
         except Exception as exc:  # pragma: no cover - surface runtime failures cleanly
