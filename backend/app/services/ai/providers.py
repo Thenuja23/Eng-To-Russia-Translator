@@ -212,28 +212,33 @@ class _Retryable(ProviderError):
     """Transient provider failure (retried once)."""
 
 
-def build_providers(order: Optional[str] = None, credentials: Optional[dict[str, str]] = None, models: Optional[dict[str, str]] = None) -> List[Provider]:
+def build_providers(
+    order: Optional[str] = None,
+    credentials: Optional[dict[str, str]] = None,
+    models: Optional[dict[str, str]] = None,
+    use_server_defaults: bool = True,
+) -> List[Provider]:
     """Build the configured provider list in the requested order."""
     catalog = {
         "openai": ProviderConfig(
             name="openai",
             kind="openai",
             model=settings.openai_model,
-            api_key=settings.openai_api_key,
+            api_key=settings.openai_api_key if use_server_defaults else None,
             base_url=settings.openai_base_url,
         ),
         "anthropic": ProviderConfig(
             name="anthropic",
             kind="anthropic",
             model=settings.anthropic_model,
-            api_key=settings.anthropic_api_key,
+            api_key=settings.anthropic_api_key if use_server_defaults else None,
             base_url=settings.anthropic_base_url,
         ),
         "perplexity": ProviderConfig(
             name="perplexity",
             kind="perplexity",
             model=settings.perplexity_model,
-            api_key=settings.perplexity_api_key,
+            api_key=settings.perplexity_api_key if use_server_defaults else None,
             base_url=settings.perplexity_base_url,
         ),
     }

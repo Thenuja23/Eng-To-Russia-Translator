@@ -38,6 +38,7 @@ const FALLBACK_ENGINES = [
 const ENGINE_NAMES = {
   google: 'Google Translate',
   opustmt: 'Offline · Opus-MT',
+  mymemory: 'Online · MyMemory',
   nllb: 'Offline · NLLB',
   hybrid: 'Hybrid',
   fallback: 'Offline glossary',
@@ -46,7 +47,9 @@ const ENGINE_NAMES = {
 
 function engineOptionLabel(option) {
   if (option.id === 'auto') {
-    return option.resolved === 'google' ? 'Auto · Google Translate' : 'Auto (recommended)'
+    if (option.resolved === 'google') return 'Auto · Google Translate'
+    if (option.resolved === 'mymemory') return 'Auto · Online (MyMemory)'
+    return 'Auto (recommended)'
   }
   return option.label
 }

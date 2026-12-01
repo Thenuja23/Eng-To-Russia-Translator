@@ -8,3 +8,4 @@ tests/
 *.pth
 *.onnx
 *.bin
+.DS_Store

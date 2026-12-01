@@ -5,6 +5,7 @@ they return 503 with actionable setup instructions. Keys stay server-side.
 """
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request, Query
@@ -16,6 +17,8 @@ from app.services.ai.ratelimit import SlidingWindowLimiter
 from app.services.ai import user_store
 from app.services.ai.providers import build_providers
 from app.services.auth.sessions import session_user
+
+logger = logging.getLogger("app.ai")
 
 router = APIRouter(prefix="/ai", tags=["ai"])
 
@@ -187,7 +190,13 @@ def _account_ensemble(request: Request) -> tuple[Ensemble, dict | None]:
         # Preserve public API compatibility for deployments that allow anonymous API calls.
         return ensemble, None
     prefs = user_store.preferences(user["id"])
-    personal = user_store.get_credentials(user["id"]) if user_store.credential_names(user["id"]) else {}
+    personal: dict[str, str] = {}
+    if user_store.credential_names(user["id"]):
+        try:
+            personal = user_store.get_credentials(user["id"])
+        except Exception as exc:  # noqa: BLE001 - missing/rotated key must not break /ai/status
+            logger.warning("Could not decrypt saved AI credentials for user %s: %s", user["id"], exc)
+            personal = {}
     mode = prefs.get("provider_mode", "auto")
     selected = prefs.get("providers", ["openai", "anthropic", "perplexity"])
     if mode == "personal":
@@ -197,12 +206,14 @@ def _account_ensemble(request: Request) -> tuple[Ensemble, dict | None]:
         # Custom selections use personal keys only to avoid an unexpected bill.
     else:
         credentials = {**{k: getattr(settings, f"{k}_api_key") for k in selected if getattr(settings, f"{k}_api_key", None)}, **personal}
-    if mode in ("custom", "personal"):
-        order = ",".join(selected)
-    else:
-        order = ",".join(selected)
+    order = ",".join(selected)
     models = {k: getattr(settings, f"{k}_model") for k in ("openai", "anthropic", "perplexity")}
-    providers = build_providers(order, credentials, models)
+    providers = build_providers(
+        order,
+        credentials,
+        models,
+        use_server_defaults=(mode == "auto"),
+    )
     providers = [p for p in providers if p.name in selected]
     return Ensemble(providers=providers), user
 

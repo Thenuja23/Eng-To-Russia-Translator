@@ -9,7 +9,7 @@ import { ocrImage } from '../lib/api'
  * `onTextExtracted` (the page puts it in the Russian textarea so the user can
  * fix OCR mistakes before translating — OCR of cursive is imperfect).
  */
-const ENGINE_NAMES = { pytesseract: 'Tesseract', easyocr: 'EasyOCR' }
+const ENGINE_NAMES = { pytesseract: 'Tesseract', easyocr: 'EasyOCR', 'ocr.space': 'OCR.space' }
 
 function engineLabel(engine) {
   const [name, variant] = engine.split('/')

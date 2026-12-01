@@ -8,6 +8,7 @@ Switching to Postgres later only requires replacing this module.
 from __future__ import annotations
 
 import sqlite3
+import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -15,6 +16,9 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 from app.core.config import settings
+
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_PATHS: set[str] = set()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -111,16 +115,60 @@ def new_id() -> str:
     return str(uuid.uuid4())
 
 
-@contextmanager
-def connect() -> Iterator[sqlite3.Connection]:
+def _resolve_db_path() -> Path:
     path = Path(settings.auth_db_path)
     if not path.is_absolute():
         # Resolve relative paths against the backend directory, not the CWD.
         path = Path(__file__).resolve().parents[3] / path
     path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _open_connection(path: Path) -> sqlite3.Connection:
     connection = sqlite3.connect(path, timeout=10)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
+    return connection
+
+
+def _apply_schema(connection: sqlite3.Connection) -> None:
+    connection.executescript(SCHEMA)
+    # Idempotent, additive migrations preserve all existing account and
+    # token records while bringing databases created by earlier versions
+    # up to the current schema.
+    user_columns = {
+        row["name"] for row in connection.execute("PRAGMA table_info(users)")
+    }
+    if "email_verified_at" not in user_columns:
+        connection.execute("ALTER TABLE users ADD COLUMN email_verified_at TEXT")
+    token_columns = {
+        row["name"] for row in connection.execute("PRAGMA table_info(auth_tokens)")
+    }
+    if "target_email" not in token_columns:
+        connection.execute("ALTER TABLE auth_tokens ADD COLUMN target_email TEXT")
+
+
+def _ensure_initialized(path: Path) -> None:
+    key = str(path.resolve())
+    if key in _INITIALIZED_PATHS and path.exists():
+        return
+    with _INIT_LOCK:
+        if key in _INITIALIZED_PATHS and path.exists():
+            return
+        connection = _open_connection(path)
+        try:
+            _apply_schema(connection)
+            connection.commit()
+        finally:
+            connection.close()
+        _INITIALIZED_PATHS.add(key)
+
+
+@contextmanager
+def connect() -> Iterator[sqlite3.Connection]:
+    path = _resolve_db_path()
+    _ensure_initialized(path)
+    connection = _open_connection(path)
     try:
         yield connection
         connection.commit()
@@ -129,21 +177,15 @@ def connect() -> Iterator[sqlite3.Connection]:
 
 
 def init_db() -> None:
-    with connect() as connection:
-        connection.executescript(SCHEMA)
-        # Idempotent, additive migrations preserve all existing account and
-        # token records while bringing databases created by earlier versions
-        # up to the current schema.
-        user_columns = {
-            row["name"] for row in connection.execute("PRAGMA table_info(users)")
-        }
-        if "email_verified_at" not in user_columns:
-            connection.execute("ALTER TABLE users ADD COLUMN email_verified_at TEXT")
-        token_columns = {
-            row["name"] for row in connection.execute("PRAGMA table_info(auth_tokens)")
-        }
-        if "target_email" not in token_columns:
-            connection.execute("ALTER TABLE auth_tokens ADD COLUMN target_email TEXT")
+    path = _resolve_db_path()
+    with _INIT_LOCK:
+        connection = _open_connection(path)
+        try:
+            _apply_schema(connection)
+            connection.commit()
+        finally:
+            connection.close()
+        _INITIALIZED_PATHS.add(str(path.resolve()))
 
 
 def row_to_user(row: Optional[sqlite3.Row]) -> Optional[dict]:

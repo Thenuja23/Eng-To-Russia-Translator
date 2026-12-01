@@ -17,6 +17,7 @@ the UI.
 """
 from __future__ import annotations
 
+import importlib.util
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -27,6 +28,7 @@ from .opusmt import OpusMTTranslator
 from .nllb import NLLBTranslator
 from .fallback_dict import FallbackTranslator
 from .google_translate import GoogleTranslateTranslator
+from .mymemory import MyMemoryTranslator
 from .token_protector import TokenProtector
 from .cache import TranslationCache
 from app.core.config import settings
@@ -42,9 +44,14 @@ _ENGINE_LABELS = {
     "hybrid": "Best quality (Google + offline)",
     "google": "Google Translate (online)",
     "opustmt": "Offline (Opus-MT)",
+    "mymemory": "Online (MyMemory, free)",
     "nllb": "Offline (NLLB, experimental)",
     "fallback": "Offline glossary (limited)",
 }
+
+
+def _transformers_available() -> bool:
+    return importlib.util.find_spec("transformers") is not None
 
 
 class TranslationService:
@@ -82,8 +89,23 @@ class TranslationService:
             self._translators["google"] = GoogleTranslateTranslator()
             self._enabled["google"] = True
 
+        if settings.enable_mymemory_fallback:
+            self._translators["mymemory"] = MyMemoryTranslator()
+            self._enabled["mymemory"] = True
+
         self._translators["fallback"] = FallbackTranslator()
         self._enabled["fallback"] = True
+
+    def _opustmt_usable(self) -> bool:
+        translator = self._translators.get("opustmt")
+        if translator is None or not self._enabled.get("opustmt"):
+            return False
+        # Unit tests inject mock objects in place of OpusMTTranslator; treat any
+        # non-OpusMTTranslator stand-in as usable, and check `transformers` only
+        # for the real neural wrapper.
+        if not isinstance(translator, OpusMTTranslator):
+            return True
+        return _transformers_available()
 
     def get_available_engines(self) -> List[str]:
         return [key for key in self._translators if self._enabled.get(key)]
@@ -91,16 +113,23 @@ class TranslationService:
     def get_engine_details(self) -> List[Dict[str, Any]]:
         google = "google" in self._translators and self._enabled.get("google", False)
         nllb = "nllb" in self._translators and self._enabled.get("nllb", False)
-        auto_resolved = "google" if google else self.default
+        opustmt_ok = self._opustmt_usable()
+        mymemory_ok = "mymemory" in self._translators and self._enabled.get("mymemory", False)
+        if google:
+            auto_resolved = "google"
+        elif self.default == "opustmt" and not opustmt_ok and mymemory_ok:
+            auto_resolved = "mymemory"
+        else:
+            auto_resolved = self.default
         details: List[Dict[str, Any]] = [
             {
                 "id": "auto",
                 "label": _ENGINE_LABELS["auto"],
                 "available": True,
-                "online": google,
+                "online": google or (auto_resolved == "mymemory"),
                 "resolved": auto_resolved,
                 "description": (
-                    "Uses Google Translate when configured, otherwise the offline model."
+                    "Uses Google Translate when configured, otherwise the best available translator."
                 ),
             },
             {
@@ -129,11 +158,25 @@ class TranslationService:
             {
                 "id": "opustmt",
                 "label": _ENGINE_LABELS["opustmt"],
-                "available": True,
+                "available": opustmt_ok,
                 "online": False,
-                "description": "Runs entirely on this machine with MarianMT.",
+                "description": (
+                    "Runs entirely on this machine with MarianMT."
+                    if opustmt_ok
+                    else "Requires local PyTorch + transformers (unavailable in serverless mode)."
+                ),
             },
         ]
+        if mymemory_ok:
+            details.append(
+                {
+                    "id": "mymemory",
+                    "label": _ENGINE_LABELS["mymemory"],
+                    "available": True,
+                    "online": True,
+                    "description": "Free online EN↔RU translation via MyMemory (no API key required).",
+                }
+            )
         if nllb:
             details.append(
                 {
@@ -210,9 +253,27 @@ class TranslationService:
     def _resolve(self, requested: str) -> str:
         requested = (requested or "").strip().lower()
         if requested in ("", "default", "auto"):
-            return "google" if "google" in self._translators else self.default
+            if "google" in self._translators:
+                return "google"
+            if (
+                self.default == "opustmt"
+                and not self._opustmt_usable()
+                and "mymemory" in self._translators
+                and self._enabled.get("mymemory")
+            ):
+                return "mymemory"
+            return self.default
         if requested == "hybrid":
-            return "hybrid" if "google" in self._translators else self.default
+            if "google" in self._translators:
+                return "hybrid"
+            if (
+                self.default == "opustmt"
+                and not self._opustmt_usable()
+                and "mymemory" in self._translators
+                and self._enabled.get("mymemory")
+            ):
+                return "mymemory"
+            return self.default
         if requested not in self._translators or not self._enabled.get(requested):
             return self.default
         return requested
@@ -519,11 +580,13 @@ class TranslationService:
             first_error = (result.meta or {}).get("error", "")
 
         # Fallback chain. Explicit offline requests never touch the network.
-        allow_online = requested in ("", "default", "auto", "hybrid", "google")
+        allow_online = requested in ("", "default", "auto", "hybrid", "google", "mymemory")
         order: List[str] = []
         if allow_online and "google" in self._translators:
             order.append("google")
         order.extend([self.default, "opustmt"])
+        if allow_online and "mymemory" in self._translators:
+            order.append("mymemory")
         order.append("fallback")
 
         for candidate in order:

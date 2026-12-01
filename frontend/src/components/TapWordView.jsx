@@ -1,9 +1,44 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import CopyButton from './CopyButton'
+import { transliterate } from '../lib/translit'
+import { translateText } from '../lib/api'
 
 const TapWordView = ({ text = '', words = [] }) => {
   const [selected, setSelected] = useState(null)
+  const [meaning, setMeaning] = useState('')
+  const [meaningLoading, setMeaningLoading] = useState(false)
   const wordList = words.length > 0 ? words : text.split(/\s+/).filter(Boolean)
+
+  useEffect(() => {
+    setSelected(null)
+    setMeaning('')
+    setMeaningLoading(false)
+  }, [text])
+
+  useEffect(() => {
+    if (!selected?.word) {
+      setMeaning('')
+      setMeaningLoading(false)
+      return undefined
+    }
+    let active = true
+    setMeaningLoading(true)
+    setMeaning('')
+    translateText(selected.word, 'ru', 'en')
+      .then((res) => {
+        if (!active) return
+        setMeaning((res?.translated_text || '').trim() || '—')
+      })
+      .catch(() => {
+        if (active) setMeaning('Unavailable')
+      })
+      .finally(() => {
+        if (active) setMeaningLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [selected])
 
   return (
     <section className="card">
@@ -67,11 +102,11 @@ const TapWordView = ({ text = '', words = [] }) => {
               </div>
               <div className="flex gap-2">
                 <dt className="font-medium text-gray-500 dark:text-gray-400 w-28 shrink-0">Sound:</dt>
-                <dd className="text-gray-500">transliteration TBD</dd>
+                <dd>{transliterate(selected.word)}</dd>
               </div>
               <div className="flex gap-2">
                 <dt className="font-medium text-gray-500 dark:text-gray-400 w-28 shrink-0">Meaning:</dt>
-                <dd className="text-gray-500">translation TBD</dd>
+                <dd>{meaningLoading ? 'Looking up…' : (meaning || '—')}</dd>
               </div>
             </dl>
           </div>

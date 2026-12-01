@@ -1,9 +1,12 @@
+import os
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 # Resolve backend/.env regardless of the directory uvicorn is started from.
 _ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
+_DEFAULT_AUTH_DB = str(Path(__file__).resolve().parents[2] / "auth.db")
 
 
 class Settings(BaseSettings):
@@ -26,6 +29,10 @@ class Settings(BaseSettings):
     # NLLB is a 2.4 GB download with a non-commercial licence, so it is opt-in.
     # Set ENABLE_NLLB=true to expose it via `engine: "nllb"`.
     enable_nllb: bool = False
+    # Lightweight online fallback (MyMemory, no key required) when local neural
+    # weights/transformers are absent (e.g. serverless deployments).
+    enable_mymemory_fallback: bool = True
+    mymemory_timeout_seconds: float = 12.0
 
     # Reject absurdly large inputs instead of blocking the worker.
     max_text_chars: int = 20_000
@@ -100,16 +107,17 @@ class Settings(BaseSettings):
     # are hashed with scrypt, or PBKDF2-HMAC-SHA256 on Python builds without
     # scrypt support. Session tokens are opaque random values stored as
     # hashes; only an HttpOnly cookie ever carries them.
-    auth_db_path: str = str(Path(__file__).resolve().parents[2] / "auth.db")
+    auth_db_path: str = Field(default=_DEFAULT_AUTH_DB)
     auth_session_days: int = 30
     auth_cookie_name: str = "etr_session"
+    auth_session_secret: Optional[str] = None
     # Only trust X-Forwarded-For when the immediate peer matches this explicit
     # list of proxy IPs/CIDRs. Leave empty when clients can reach the API
     # directly; this prevents callers from choosing their own throttle IP.
     auth_trusted_proxy_ips: str = ""
-    # Set true when the site is served over HTTPS in production.
-    # In production the site is HTTPS, so cookies must be Secure.
-    auth_cookie_secure: bool = True
+    # Set true when the site is served over HTTPS in production; HTTPS proxy
+    # headers (X-Forwarded-Proto: https) also mark the cookie Secure automatically.
+    auth_cookie_secure: bool = False
     # Public origin of the frontend; used for Google redirects and email links.
     auth_app_base_url: str = "https://eng-to-russia-translator.vercel.app"
     # Require a session for the translation/OCR/vocab/AI endpoints. The UI always
@@ -179,8 +187,14 @@ class Settings(BaseSettings):
         "http://127.0.0.1:3000,http://localhost:3000,"
         "https://eng-to-russia-translator.vercel.app"
     )
-    # Also allow any localhost/LAN port during development.
-    cors_origin_regex: str = r"^https?://(localhost|127\.0\.0\.1|\[::1\]|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3})(:\d+)?$"
+    # Also allow any localhost/LAN port during development and Vercel preview URLs.
+    cors_origin_regex: str = r"^https?://(localhost|127\.0\.0\.1|\[::1\]|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3})(:\d+)?$|^https://eng-to-russia-translator(?:-[a-z0-9-]+)?\.vercel\.app$"
+
+    def model_post_init(self, __context: Any) -> None:
+        # On Vercel serverless functions, the deployment bundle (/var/task) is
+        # read-only, so default SQLite storage to /tmp unless overridden.
+        if os.environ.get("VERCEL") and not os.environ.get("AUTH_DB_PATH") and self.auth_db_path == _DEFAULT_AUTH_DB:
+            self.auth_db_path = "/tmp/etr_auth.db"
 
     @property
     def cors_origin_list(self) -> List[str]:
