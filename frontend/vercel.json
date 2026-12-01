@@ -1,10 +1,5 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "functions": {
-    "api/index.py": {
-      "includeFiles": "backend_app/**"
-    }
-  },
   "rewrites": [
     { "source": "/health", "destination": "/api/index?__path=/health" },
     { "source": "/ocr", "destination": "/api/index?__path=/ocr" },
