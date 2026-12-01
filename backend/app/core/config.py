@@ -1,5 +1,6 @@
 import os
-from pydantic import Field
+import re
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pathlib import Path
 from typing import Any, List, Optional
@@ -195,6 +196,67 @@ class Settings(BaseSettings):
         # read-only, so default SQLite storage to /tmp unless overridden.
         if os.environ.get("VERCEL") and not os.environ.get("AUTH_DB_PATH") and self.auth_db_path == _DEFAULT_AUTH_DB:
             self.auth_db_path = "/tmp/etr_auth.db"
+
+    @field_validator(
+        "warn_nllb_noncommercial",
+        "enable_nllb",
+        "enable_mymemory_fallback",
+        "ai_enabled",
+        "ai_history_enabled_by_default",
+        "vocab_online_lookup",
+        "auth_cookie_secure",
+        "auth_protect_features",
+        "auth_smtp_starttls",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_bool_env(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            token = re.split(r"[\s(#;]+", value.strip(), maxsplit=1)[0].lower()
+            if token in {"true", "1", "yes", "on", "y"}:
+                return True
+            if token in {"false", "0", "no", "off", "n", ""}:
+                return False
+        return value
+
+    @field_validator(
+        "opusmt_num_beams",
+        "max_text_chars",
+        "max_ocr_upload_bytes",
+        "google_translate_timeout_seconds",
+        "google_translate_retries",
+        "google_translate_max_chars",
+        "translation_cache_ttl_seconds",
+        "translation_cache_max_entries",
+        "ai_timeout_seconds",
+        "ai_max_chars",
+        "ai_max_requests_per_minute",
+        "ai_cache_ttl_seconds",
+        "ai_temperature",
+        "ai_history_retention_entries",
+        "vocab_lookup_timeout_seconds",
+        "vocab_max_online_words",
+        "mymemory_timeout_seconds",
+        "auth_session_days",
+        "auth_smtp_port",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_number_env(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped:
+                return re.split(r"[\s(#;]+", stripped, maxsplit=1)[0]
+        return value
+
+    @field_validator("auth_app_base_url", "auth_google_redirect_uri", mode="before")
+    @classmethod
+    def _coerce_url_env(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped:
+                return re.split(r"[\s(#;]+", stripped, maxsplit=1)[0]
+        return value
 
     @property
     def cors_origin_list(self) -> List[str]:
